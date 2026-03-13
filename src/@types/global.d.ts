@@ -11,6 +11,13 @@ import type { DurationFormat as PolyfillDurationFormat } from "@formatjs/intl-du
 import { type Controls } from "../controls";
 
 declare global {
+  interface ScreenShareBridge {
+    requestPermission: () => void;
+    pollLatestJpegBase64: () => string | null;
+    isCaptureActive?: () => boolean;
+    reportStatus?: (message: string) => void;
+  }
+
   interface Document {
     // Safari only supports this prefixed, so tell the type system about it
     webkitExitFullscreen: () => void;
@@ -19,6 +26,7 @@ declare global {
 
   interface Window {
     controls: Controls;
+    screenShareBridge?: ScreenShareBridge;
     setLKLogLevel: typeof setLKLogLevel;
   }
 

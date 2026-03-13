@@ -91,6 +91,142 @@ export enum TrackState {
   Ready = "tracks_ready",
 }
 
+interface NativeScreenShareSession {
+  stream: MediaStream;
+  stop: () => void;
+}
+
+let nativeScreenShareSession: NativeScreenShareSession | null = null;
+
+function getNativeScreenShareBridge(): ScreenShareBridge | undefined {
+  return typeof window !== "undefined" ? window.screenShareBridge : undefined;
+}
+
+function supportsNativeScreenShareBridge(): boolean {
+  const bridge = getNativeScreenShareBridge();
+  return !!bridge?.requestPermission && !!bridge?.pollLatestJpegBase64;
+}
+
+function stopNativeScreenShareSession(): void {
+  nativeScreenShareSession?.stop();
+  nativeScreenShareSession = null;
+}
+
+async function waitForNativeScreenSharePermission(): Promise<boolean> {
+  const bridge = getNativeScreenShareBridge();
+  if (!bridge?.requestPermission) return false;
+
+  return await new Promise<boolean>((resolve) => {
+    let finished = false;
+    const finish = (granted: boolean): void => {
+      if (finished) return;
+      finished = true;
+      window.removeEventListener(
+        "elementx:screenshare-permission-result",
+        onPermissionResult as EventListener,
+      );
+      window.clearTimeout(timeoutId);
+      resolve(granted);
+    };
+    const onPermissionResult = (event: Event): void => {
+      const granted = Boolean(
+        (event as CustomEvent<{ granted?: boolean }>).detail?.granted,
+      );
+      finish(granted);
+    };
+    const timeoutId = window.setTimeout(() => finish(false), 30_000);
+    window.addEventListener(
+      "elementx:screenshare-permission-result",
+      onPermissionResult as EventListener,
+      { once: true },
+    );
+    bridge.requestPermission();
+  });
+}
+
+async function createNativeScreenShareStream(
+  logger: Logger,
+): Promise<MediaStream> {
+  if (nativeScreenShareSession !== null) return nativeScreenShareSession.stream;
+
+  const bridge = getNativeScreenShareBridge();
+  if (!bridge?.pollLatestJpegBase64) {
+    throw new Error("Native screen share bridge is unavailable");
+  }
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 720;
+  canvas.height = 1280;
+
+  const context = canvas.getContext("2d");
+  if (context === null) {
+    throw new Error("Failed to create 2d canvas context for native screenshare");
+  }
+
+  const image = new Image();
+  let drawing = false;
+  let lastFrame: string | null = null;
+
+  const drawBase64Frame = async (base64: string): Promise<void> =>
+    await new Promise((resolve, reject) => {
+      image.onload = () => {
+        try {
+          if (canvas.width !== image.naturalWidth || canvas.height !== image.naturalHeight) {
+            canvas.width = image.naturalWidth;
+            canvas.height = image.naturalHeight;
+          }
+          context.drawImage(image, 0, 0, canvas.width, canvas.height);
+          resolve();
+        } catch (error) {
+          reject(error);
+        }
+      };
+      image.onerror = () => reject(new Error("Failed to decode native screenshare frame"));
+      image.src = `data:image/jpeg;base64,${base64}`;
+    });
+
+  const pollAndDraw = async (): Promise<void> => {
+    if (drawing) return;
+    const frame = bridge.pollLatestJpegBase64();
+    if (!frame || frame === lastFrame) return;
+    drawing = true;
+    try {
+      await drawBase64Frame(frame);
+      lastFrame = frame;
+    } catch (error) {
+      logger.error("Failed to draw native screenshare frame", error);
+    } finally {
+      drawing = false;
+    }
+  };
+
+  await pollAndDraw();
+  const intervalId = window.setInterval(() => {
+    void pollAndDraw();
+  }, 120);
+  const stream = canvas.captureStream(8);
+  const track = stream.getVideoTracks()[0];
+  if (track === undefined) {
+    window.clearInterval(intervalId);
+    throw new Error("Canvas captureStream did not return a video track");
+  }
+
+  nativeScreenShareSession = {
+    stream,
+    stop: () => {
+      window.clearInterval(intervalId);
+      stream.getTracks().forEach((t) => t.stop());
+    },
+  };
+
+  track.addEventListener("ended", () => {
+    stopNativeScreenShareSession();
+  });
+
+  logger.info("Using native Android screen share bridge stream");
+  return stream;
+}
+
 export type LocalMemberMediaState =
   | {
       tracks: TrackState;
@@ -631,9 +767,12 @@ export const createLocalMembership$ = ({
     ),
   );
 
+  const hasBrowserGetDisplayMedia =
+    "getDisplayMedia" in (navigator.mediaDevices ?? {});
+  const hasNativeScreenShare = supportsNativeScreenShareBridge();
   let toggleScreenSharing: (() => void) | null = null;
   if (
-    "getDisplayMedia" in (navigator.mediaDevices ?? {}) &&
+    (hasBrowserGetDisplayMedia || hasNativeScreenShare) &&
     !getUrlParams().hideScreensharing
   ) {
     toggleScreenSharing = (): void => {
@@ -649,6 +788,7 @@ export const createLocalMembership$ = ({
           targetScreenshareState ? "On" : "Off"
         }`,
       );
+      if (!targetScreenshareState) stopNativeScreenShareSession();
       // If a connection is ready, toggle screen sharing.
       // We deliberately do nothing in the case of a null connection because
       // it looks nice for the call control buttons to all become available
@@ -657,9 +797,39 @@ export const createLocalMembership$ = ({
       // We also allow screen sharing to be toggled even if the connection
       // is still initializing or publishing tracks, because there's no
       // technical reason to disallow this. LiveKit will publish if it can.
-      participant$.value
-        ?.setScreenShareEnabled(targetScreenshareState, screenshareSettings)
-        .catch(logger.error);
+      const participant = participant$.value;
+      if (participant === null) return;
+
+      if (!targetScreenshareState || hasBrowserGetDisplayMedia) {
+        participant
+          .setScreenShareEnabled(targetScreenshareState, screenshareSettings)
+          .catch(logger.error);
+        return;
+      }
+
+      void (async (): Promise<void> => {
+        const granted = await waitForNativeScreenSharePermission();
+        if (!granted) {
+          logger.info("Native Android screen share permission denied");
+          return;
+        }
+
+        const mediaDevices = navigator.mediaDevices;
+        if (mediaDevices === undefined) {
+          throw new Error("navigator.mediaDevices is unavailable");
+        }
+
+        const nativeGetDisplayMedia = async (): Promise<MediaStream> =>
+          await createNativeScreenShareStream(logger);
+
+        Object.defineProperty(mediaDevices, "getDisplayMedia", {
+          configurable: true,
+          writable: true,
+          value: nativeGetDisplayMedia,
+        });
+
+        await participant.setScreenShareEnabled(true, screenshareSettings);
+      })().catch(logger.error);
     };
   }
 
