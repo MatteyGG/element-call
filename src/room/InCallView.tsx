@@ -640,7 +640,8 @@ export const InCallView: FC<InCallViewProps> = ({
 
   const buttons: JSX.Element[] = [];
 
-  const buttonSize = layout.type === "pip" ? "sm" : "lg";
+  const isCompactControls = layout.type === "pip" || bounds.width <= 370;
+  const buttonSize = isCompactControls ? "sm" : "lg";
   buttons.push(
     <MicButton
       size={buttonSize}
@@ -659,18 +660,21 @@ export const InCallView: FC<InCallViewProps> = ({
       data-testid="incall_videomute"
     />,
   );
-  if (vm.toggleScreenSharing !== null) {
-    buttons.push(
-      <ShareScreenButton
-        size={buttonSize}
-        key="share_screen"
-        className={styles.shareScreen}
-        enabled={sharingScreen}
-        onClick={vm.toggleScreenSharing}
-        data-testid="incall_screenshare"
-      />,
-    );
-  }
+  buttons.push(
+    <ShareScreenButton
+      size={buttonSize}
+      key="share_screen"
+      className={styles.shareScreen}
+      enabled={sharingScreen}
+      onClick={
+        vm.toggleScreenSharing ??
+        (() => {
+          window.alert("Screen sharing is unavailable on this device right now.");
+        })
+      }
+      data-testid="incall_screenshare"
+    />,
+  );
   if (supportsReactions) {
     buttons.push(
       <ReactionToggleButton

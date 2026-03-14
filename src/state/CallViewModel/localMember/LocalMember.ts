@@ -98,8 +98,44 @@ interface NativeScreenShareSession {
 
 let nativeScreenShareSession: NativeScreenShareSession | null = null;
 
+function getCandidateWindows(): Window[] {
+  if (typeof window === "undefined") return [];
+
+  const candidates: Window[] = [];
+  const visited = new Set<Window>();
+  let current: Window | null = window;
+
+  while (current && !visited.has(current)) {
+    visited.add(current);
+    candidates.push(current);
+    try {
+      if (current.parent && current.parent !== current) {
+        current = current.parent;
+        continue;
+      }
+    } catch (_error) {}
+    break;
+  }
+
+  try {
+    if (window.top && !visited.has(window.top)) {
+      visited.add(window.top);
+      candidates.push(window.top);
+    }
+  } catch (_error) {}
+
+  return candidates;
+}
+
 function getNativeScreenShareBridge(): ScreenShareBridge | undefined {
-  return typeof window !== "undefined" ? window.screenShareBridge : undefined;
+  for (const candidate of getCandidateWindows()) {
+    try {
+      if (candidate.screenShareBridge) {
+        return candidate.screenShareBridge;
+      }
+    } catch (_error) {}
+  }
+  return undefined;
 }
 
 function supportsNativeScreenShareBridge(): boolean {
@@ -769,12 +805,8 @@ export const createLocalMembership$ = ({
 
   const hasBrowserGetDisplayMedia =
     "getDisplayMedia" in (navigator.mediaDevices ?? {});
-  const hasNativeScreenShare = supportsNativeScreenShareBridge();
   let toggleScreenSharing: (() => void) | null = null;
-  if (
-    (hasBrowserGetDisplayMedia || hasNativeScreenShare) &&
-    !getUrlParams().hideScreensharing
-  ) {
+  if (!getUrlParams().hideScreensharing) {
     toggleScreenSharing = (): void => {
       const screenshareSettings: ScreenShareCaptureOptions = {
         audio: true,
@@ -799,6 +831,18 @@ export const createLocalMembership$ = ({
       // technical reason to disallow this. LiveKit will publish if it can.
       const participant = participant$.value;
       if (participant === null) return;
+
+      const hasNativeScreenShare = supportsNativeScreenShareBridge();
+      if (!targetScreenshareState && !hasBrowserGetDisplayMedia && !hasNativeScreenShare) {
+        stopNativeScreenShareSession();
+        return;
+      }
+
+      if (targetScreenshareState && !hasBrowserGetDisplayMedia && !hasNativeScreenShare) {
+        logger.info("Screen sharing is unavailable: no browser or native bridge support");
+        window.alert("Screen sharing is unavailable on this device right now.");
+        return;
+      }
 
       if (!targetScreenshareState || hasBrowserGetDisplayMedia) {
         participant

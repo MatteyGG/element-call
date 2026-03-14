@@ -122,7 +122,11 @@ Please see LICENSE in the repository root for full details.
 
 @media (max-width: 370px) {
   .shareScreen {
-    display: none;
+    display: flex;
+  }
+
+  .buttons {
+    gap: var(--cpd-space-2x);
   }
 
   /* PIP custom css */
